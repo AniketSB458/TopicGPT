@@ -11,12 +11,18 @@ const upload = multer({ storage: multer.memoryStorage() });
 export async function createApp() {
   const app = express();
 
+  // Helper to resolve API key (prefers user key, then NVIDIA_API_KEY, then GEMINI_API_KEY)
+  const resolveApiKey = (userApiKey?: string) => {
+    const key = userApiKey || process.env.NVIDIA_API_KEY || process.env.GEMINI_API_KEY;
+    if (!key) {
+      throw new Error("Missing API Key. Please configure NVIDIA_API_KEY or GEMINI_API_KEY.");
+    }
+    return key;
+  };
+
   // Helper to initialize Gemini API per request
   const getAI = (userApiKey?: string) => {
-    const key = userApiKey || process.env.GEMINI_API_KEY;
-    if (!key) {
-      throw new Error("Missing API Key. Please configure your API key in Settings.");
-    }
+    const key = resolveApiKey(userApiKey);
     return new GoogleGenAI({
       apiKey: key,
       httpOptions: {
@@ -179,6 +185,106 @@ export async function createApp() {
     "gemini-3.5-flash"
   ];
 
+  const NVIDIA_TEXT_MODELS = [
+    "meta/llama-3.3-70b-instruct",
+    "meta/llama-3.1-70b-instruct",
+    "meta/llama-3.1-8b-instruct"
+  ];
+
+  const NVIDIA_VISION_MODELS = [
+    "meta/llama-3.2-90b-vision-instruct",
+    "meta/llama-3.2-11b-vision-instruct"
+  ];
+
+  async function callNvidiaWithRetry(apiKey: string, params: any, retries = 3) {
+    const contents: any[] = params.contents || [];
+    const hasImage = contents.some(
+      (c) => typeof c === "object" && c?.inlineData?.mimeType?.startsWith("image/")
+    );
+    const hasAudio = contents.some(
+      (c) => typeof c === "object" && c?.inlineData?.mimeType?.startsWith("audio/")
+    );
+    if (hasAudio) {
+      throw new Error("Audio input is not supported with NVIDIA NIM models. Please use text or image input, or configure a Gemini API key.");
+    }
+
+    const userContent: any[] = contents.map((item) => {
+      if (typeof item === "string") {
+        return { type: "text", text: item };
+      }
+      if (item?.inlineData) {
+        return {
+          type: "image_url",
+          image_url: {
+            url: `data:${item.inlineData.mimeType};base64,${item.inlineData.data}`
+          }
+        };
+      }
+      return { type: "text", text: JSON.stringify(item) };
+    });
+
+    const schemaInstruction = params.config?.responseSchema
+      ? `\n\nYou MUST respond with ONLY valid JSON (no markdown, no explanation) matching this JSON schema:\n${JSON.stringify(params.config.responseSchema)}`
+      : "";
+
+    const messages = [
+      ...(params.config?.systemInstruction
+        ? [{ role: "system", content: `${params.config.systemInstruction}${schemaInstruction}` }]
+        : []),
+      { role: "user", content: hasImage ? userContent : userContent.map((p) => p.text).join("\n\n") }
+    ];
+
+    const modelSequence = hasImage ? NVIDIA_VISION_MODELS : NVIDIA_TEXT_MODELS;
+
+    for (let attempt = 0; attempt <= retries; attempt++) {
+      const currentModel = modelSequence[Math.min(attempt, modelSequence.length - 1)];
+      try {
+        const resp = await fetch("https://integrate.api.nvidia.com/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            "Authorization": `Bearer ${apiKey}`,
+            "Content-Type": "application/json"
+          },
+          body: JSON.stringify({
+            model: currentModel,
+            messages,
+            temperature: 0.3,
+            max_tokens: 4096
+          })
+        });
+
+        if (!resp.ok) {
+          const errText = await resp.text();
+          const err: any = new Error(`NVIDIA API error (${resp.status}): ${errText}`);
+          err.status = resp.status;
+          throw err;
+        }
+
+        const data: any = await resp.json();
+        const text = data?.choices?.[0]?.message?.content;
+        if (!text) {
+          throw new Error("Empty response from NVIDIA API");
+        }
+        return { text };
+      } catch (e: any) {
+        const isRetryable = e?.status === 429 || e?.status === 503 || e?.status === 404;
+        if (isRetryable && attempt < retries) {
+          await new Promise((res) => setTimeout(res, 500 * Math.pow(1.4, attempt)));
+        } else {
+          throw e;
+        }
+      }
+    }
+  }
+
+  async function callAIWithRetry(userApiKey: string | undefined, params: any) {
+    const key = resolveApiKey(userApiKey);
+    if (key.startsWith("nvapi-")) {
+      return callNvidiaWithRetry(key, params);
+    }
+    return callGeminiWithRetry(getAI(key), params);
+  }
+
   // Create a helper for Gemini calls with retry logic and multi-tier model fallback
   async function callGeminiWithRetry(ai: any, params: any, retries = 5) {
     const requestedModel = params.model || FALLBACK_MODELS[0];
@@ -274,7 +380,7 @@ If there's clearly only one topic, provide 3 different angles, depths, or subtop
           required: ["options"]
         };
 
-        const response = await callGeminiWithRetry(getAI(apiKey), {
+        const response = await callAIWithRetry(apiKey, {
           model: FALLBACK_MODELS[0],
           contents: [
             ...contents,
@@ -398,7 +504,7 @@ Return ONLY a valid JSON object with the specified schema.`;
           ]
         };
 
-        const response = await callGeminiWithRetry(getAI(apiKey), {
+        const response = await callAIWithRetry(apiKey, {
           model: FALLBACK_MODELS[0],
           contents: contents,
           config: {
