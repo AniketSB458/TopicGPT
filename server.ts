@@ -1,7 +1,6 @@
 import express from "express";
 import path from "path";
 import fs from "fs";
-import { createServer as createViteServer } from "vite";
 import { GoogleGenAI, Type } from "@google/genai";
 import "dotenv/config";
 import multer from "multer";
@@ -9,9 +8,8 @@ import rateLimit from "express-rate-limit";
 
 const upload = multer({ storage: multer.memoryStorage() });
 
-async function startServer() {
+export async function createApp() {
   const app = express();
-  const PORT = 3000;
 
   // Helper to initialize Gemini API per request
   const getAI = (userApiKey?: string) => {
@@ -48,7 +46,9 @@ async function startServer() {
   const activeUsersMap = new Map<string, number>();
   
   // Persist registered users across server restarts
-  const usersFile = path.join(process.cwd(), 'users.json');
+  const usersFile = process.env.VERCEL
+    ? path.join('/tmp', 'users.json')
+    : path.join(process.cwd(), 'users.json');
   let registeredUsers = new Set<string>();
   try {
     if (fs.existsSync(usersFile)) {
@@ -562,24 +562,32 @@ Return ONLY a valid JSON object with the specified schema.`;
     res.status(err.status || 500).json({ error: err.message || "An unexpected server error occurred." });
   });
 
-  // Vite middleware for development
-  if (process.env.NODE_ENV !== "production") {
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: "spa",
-    });
-    app.use(vite.middlewares);
-  } else {
-    const distPath = path.join(process.cwd(), 'dist');
-    app.use(express.static(distPath));
-    app.get('*', (req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
-    });
+  // Vite middleware for development (not used in Vercel serverless)
+  if (!process.env.VERCEL) {
+    if (process.env.NODE_ENV !== "production") {
+      const { createServer: createViteServer } = await import("vite");
+      const vite = await createViteServer({
+        server: { middlewareMode: true },
+        appType: "spa",
+      });
+      app.use(vite.middlewares);
+    } else {
+      const distPath = path.join(process.cwd(), 'dist');
+      app.use(express.static(distPath));
+      app.get('*', (req, res) => {
+        res.sendFile(path.join(distPath, 'index.html'));
+      });
+    }
   }
 
-  app.listen(PORT, "0.0.0.0", () => {
-    console.log(`Server running on http://localhost:${PORT}`);
-  });
+  return app;
 }
 
-startServer();
+if (!process.env.VERCEL) {
+  const PORT = Number(process.env.PORT) || 3000;
+  createApp().then((app) => {
+    app.listen(PORT, "0.0.0.0", () => {
+      console.log(`Server running on http://localhost:${PORT}`);
+    });
+  });
+}
